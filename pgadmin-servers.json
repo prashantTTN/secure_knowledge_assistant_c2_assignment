@@ -1,0 +1,13 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "Knowledge Assistant DB",
+      "Group": "Servers",
+      "Host": "postgres",
+      "Port": 5432,
+      "MaintenanceDB": "knowledge_assistant",
+      "Username": "postgres",
+      "SSLMode": "prefer"
+    }
+  }
+}
