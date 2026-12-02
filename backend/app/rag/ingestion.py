@@ -79,6 +79,25 @@ def parse_markdown_sections(content: str) -> List[Dict[str, Any]]:
     return sections
 
 
+def _sections_unchanged(db: Session, doc: Document, title: str, raw_sections: List[Dict[str, Any]]) -> bool:
+    """True when the stored sections match the parsed ones and all already have embeddings.
+    The document title counts too, because it is part of the text that gets embedded."""
+    if doc.title != title:
+        return False
+    stored = (
+        db.query(DocumentSection)
+        .filter(DocumentSection.document_id == doc.id)
+        .order_by(DocumentSection.section_index)
+        .all()
+    )
+    if len(stored) != len(raw_sections):
+        return False
+    return all(
+        s.section_title == r["title"] and s.content == r["content"] and s.embedding is not None
+        for s, r in zip(stored, raw_sections)
+    )
+
+
 def ingest_document(
     db: Session,
     doc_id: str,
@@ -88,10 +107,13 @@ def ingest_document(
     version: str = "1.0",
     created_date: Optional[str] = None,
     description: Optional[str] = None,
+    force: bool = False,
 ) -> Document:
     """
     Ingest a document, split into sections, compute embeddings, and store in database.
-    Replaces existing document with the same doc_id if present.
+    Replaces existing document with the same doc_id if present. If the stored sections are
+    already identical (same title, section titles and text) the embeddings are kept and only
+    the metadata is updated, unless `force` is set.
     """
     # Extract metadata from frontmatter if present to enrich defaults
     fm_meta, clean_body = extract_frontmatter(content)
@@ -102,9 +124,22 @@ def ingest_document(
     final_desc = description or fm_meta.get("status") or fm_meta.get("confidentiality")
 
     logger.info(f"Ingesting document: {doc_id} ('{final_title}') for team '{final_team}' (v{final_version})...")
-    
-    # Upsert Document record cleanly
+
+    raw_sections = parse_markdown_sections(clean_body)
     existing = db.query(Document).filter(Document.id == doc_id).first()
+
+    # Unchanged content: keep the stored embeddings (re-embedding costs API quota and minutes)
+    if existing and raw_sections and not force and _sections_unchanged(db, existing, final_title, raw_sections):
+        existing.team = final_team
+        existing.version = final_version
+        existing.created_date = final_date
+        existing.description = final_desc
+        db.commit()
+        db.refresh(existing)
+        logger.info(f"Skipped {doc_id}: content unchanged, kept existing embeddings.")
+        return existing
+
+    # Upsert Document record cleanly
     if existing:
         existing.title = final_title
         existing.team = final_team
@@ -127,8 +162,6 @@ def ingest_document(
         db.add(doc)
         db.flush()
     
-    # Parse sections from the clean body
-    raw_sections = parse_markdown_sections(clean_body)
     if not raw_sections:
         logger.warning(f"No sections parsed for document {doc_id}")
         db.commit()

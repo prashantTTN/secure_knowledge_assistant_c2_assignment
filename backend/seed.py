@@ -1,10 +1,12 @@
 import os
+import sys
 import glob
 import logging
 from sqlalchemy.orm import Session
 from app.core.database import init_db, SessionLocal
 from app.core.security import hash_api_key
 from app.models.entities import APIKey
+from app.rag.embeddings import EmbeddingError
 from app.rag.ingestion import ingest_document, extract_frontmatter
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -33,7 +35,8 @@ SEED_KEYS = [
 ]
 
 
-def seed_database():
+def seed_database(force: bool = False):
+    """Seed keys and documents. Unchanged documents keep their embeddings unless `force` is set."""
     logger.info("Initializing database schema and pgvector extension...")
     init_db()
     
@@ -121,16 +124,25 @@ def seed_database():
             confidentiality = fm_meta.get("confidentiality", "")
             description = f"Status: {status_desc}. {confidentiality}".strip(". ")
 
-            ingest_document(
-                db=db,
-                doc_id=doc_id,
-                title=title,
-                team=team,
-                content=raw_content,
-                version=version,
-                created_date=date_str,
-                description=description or f"{title} for team {team}",
-            )
+            try:
+                ingest_document(
+                    db=db,
+                    doc_id=doc_id,
+                    title=title,
+                    team=team,
+                    content=raw_content,
+                    version=version,
+                    created_date=date_str,
+                    description=description or f"{title} for team {team}",
+                    force=force,
+                )
+            except EmbeddingError as e:
+                db.rollback()
+                logger.error(
+                    f"Seeding stopped at '{doc_id}': {e}. Documents indexed before this one are saved; "
+                    "this one and the rest keep their previous content. Wait a minute, then run seed.py again."
+                )
+                raise SystemExit(1)
 
         logger.info("Database seeding completed successfully!")
     finally:
@@ -138,4 +150,5 @@ def seed_database():
 
 
 if __name__ == "__main__":
-    seed_database()
+    # `python seed.py --force` re-embeds every document (use it to repair bad embeddings)
+    seed_database(force="--force" in sys.argv[1:])

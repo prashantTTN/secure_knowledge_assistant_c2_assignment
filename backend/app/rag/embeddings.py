@@ -1,11 +1,27 @@
 import os
+import re
+import time
 import math
 import hashlib
 import logging
+import threading
+from collections import deque
 from typing import List
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+EMBED_ITEMS_PER_MINUTE = 90      # texts embedded per rolling 60s; the free tier allows 100
+_embed_recent = deque()          # (monotonic time, number of texts) for calls in the last 60s
+_embed_lock = threading.Lock()
+
+class EmbeddingError(RuntimeError):
+    """Gemini is configured but embeddings could not be computed (for example the quota is still exhausted)."""
+
+
+EMBED_MAX_RETRIES = 3            # extra attempts after a rate-limit (429) response
+EMBED_DEFAULT_WAIT_SECONDS = 40  # used when the error does not say how long to wait
+EMBED_MAX_WAIT_SECONDS = 90      # never sleep longer than this between attempts
 
 _gemini_client = None
 _openai_client = None
@@ -42,6 +58,53 @@ def _get_openai_client():
     return _openai_client
 
 
+def _wait_for_quota(items: int) -> None:
+    """Pause until embedding `items` more texts keeps this process under the per-minute quota."""
+    with _embed_lock:
+        while True:
+            now = time.monotonic()
+            while _embed_recent and now - _embed_recent[0][0] >= 60:
+                _embed_recent.popleft()
+            used = sum(n for _, n in _embed_recent)
+            if used + items <= EMBED_ITEMS_PER_MINUTE or not _embed_recent:
+                break
+            wait = 60 - (now - _embed_recent[0][0])
+            logger.info(
+                f"Embedding quota: {used}/{EMBED_ITEMS_PER_MINUTE} texts used in the last minute. "
+                f"Waiting {wait:.0f}s before embedding {items} more."
+            )
+            time.sleep(wait)
+        _embed_recent.append((time.monotonic(), items))
+
+
+def _is_rate_limited(error: Exception) -> bool:
+    """True when the Gemini API rejected the call because the per-minute quota was exceeded."""
+    return getattr(error, "code", None) == 429 or "RESOURCE_EXHAUSTED" in str(error)
+
+
+def _retry_delay_seconds(error: Exception) -> float:
+    """Seconds the API asked us to wait (for example 'Please retry in 39.1s'), else a default."""
+    match = re.search(r"retry in ([\d.]+)s", str(error)) or re.search(r"'retryDelay': '(\d+)s'", str(error))
+    wait = float(match.group(1)) + 1 if match else EMBED_DEFAULT_WAIT_SECONDS
+    return min(wait, EMBED_MAX_WAIT_SECONDS)
+
+
+def _embed_with_retry(client, **kwargs):
+    """Call embed_content, waiting and retrying when the per-minute quota is exceeded (429)."""
+    for attempt in range(EMBED_MAX_RETRIES + 1):
+        try:
+            return client.models.embed_content(**kwargs)
+        except Exception as e:
+            if not _is_rate_limited(e) or attempt == EMBED_MAX_RETRIES:
+                raise
+            wait = _retry_delay_seconds(e)
+            logger.warning(
+                f"Gemini embedding rate limit hit (attempt {attempt + 1}/{EMBED_MAX_RETRIES + 1}). "
+                f"Waiting {wait:.0f}s before retrying."
+            )
+            time.sleep(wait)
+
+
 def _mock_embedding(text: str, dim: int = 1536) -> List[float]:
     """Generate a deterministic pseudo-random unit vector based on text hash for offline testing."""
     vec = [0.0] * dim
@@ -69,15 +132,22 @@ def get_embedding(text: str) -> List[float]:
     if g_client:
         try:
             from google.genai import types
-            res = g_client.models.embed_content(
+            _wait_for_quota(1)
+            res = _embed_with_retry(
+                g_client,
                 model="gemini-embedding-001",
                 contents=text,
                 config=types.EmbedContentConfig(output_dimensionality=settings.EMBEDDING_DIM),
             )
             if hasattr(res, "embeddings") and res.embeddings:
                 return list(res.embeddings[0].values)
+            raise EmbeddingError("Gemini returned no embedding for the query.")
+        except EmbeddingError:
+            raise
         except Exception as e:
-            logger.error(f"Gemini embedding error: {e}. Checking fallback.")
+            # A Gemini key is configured, so never substitute fake vectors: they match nothing.
+            logger.error(f"Gemini embedding error: {e}")
+            raise EmbeddingError(f"Gemini could not embed the query: {e}") from e
 
     # 2. Try OpenAI embedding
     o_client = _get_openai_client()
@@ -105,7 +175,9 @@ def get_embeddings(texts: List[str]) -> List[List[float]]:
             batch_size = 40  # Gemini batch limit is 100
             for i in range(0, len(texts), batch_size):
                 chunk = texts[i:i + batch_size]
-                res = g_client.models.embed_content(
+                _wait_for_quota(len(chunk))
+                res = _embed_with_retry(
+                    g_client,
                     model="gemini-embedding-001",
                     contents=chunk,
                     config=types.EmbedContentConfig(output_dimensionality=settings.EMBEDDING_DIM),
@@ -116,8 +188,15 @@ def get_embeddings(texts: List[str]) -> List[List[float]]:
                     break
             if len(all_embeddings) == len(texts):
                 return all_embeddings
+            raise EmbeddingError(
+                f"Gemini returned {len(all_embeddings)} embeddings for {len(texts)} texts."
+            )
+        except EmbeddingError:
+            raise
         except Exception as e:
-            logger.error(f"Gemini batch embedding error: {e}. Falling back to single/offline.")
+            # A Gemini key is configured, so never store fake vectors: they would make these texts unsearchable.
+            logger.error(f"Gemini batch embedding error: {e}")
+            raise EmbeddingError(f"Gemini could not embed {len(texts)} texts: {e}") from e
 
     # 2. Try OpenAI embeddings
     o_client = _get_openai_client()

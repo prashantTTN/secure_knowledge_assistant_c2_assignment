@@ -27,6 +27,7 @@ from app.rag.retriever import (
     list_accessible_sources,
     get_document_section_by_title,
 )
+from app.rag.embeddings import EmbeddingError
 from app.rag.ingestion import ingest_document
 from app.graph.workflow import run_knowledge_assistant
 
@@ -236,7 +237,12 @@ def ask_question(
         )
         db.add(audit_entry)
         db.commit()
-        
+
+        if isinstance(e, EmbeddingError):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The search service is temporarily unavailable. Please try again in a minute.",
+            )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An error occurred while processing your request.",
@@ -375,16 +381,24 @@ def ingest_new_document(
         )
         
     doc_id = f"doc-{payload.team.lower()}-{payload.title.lower().replace(' ', '-')[:30]}"
-    doc = ingest_document(
-        db=db,
-        doc_id=doc_id,
-        title=payload.title,
-        team=payload.team,
-        content=payload.content,
-        version=payload.version,
-        created_date=payload.created_date,
-        description=payload.description,
-    )
+    try:
+        doc = ingest_document(
+            db=db,
+            doc_id=doc_id,
+            title=payload.title,
+            team=payload.team,
+            content=payload.content,
+            version=payload.version,
+            created_date=payload.created_date,
+            description=payload.description,
+        )
+    except EmbeddingError as e:
+        db.rollback()
+        logger.error(f"Ingestion of '{doc_id}' stopped: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The document could not be indexed because the embedding service is unavailable. Nothing was changed; try again in a minute.",
+        )
     return {"message": "Document ingested successfully", "document_id": doc.id, "sections": len(doc.sections)}
 
 

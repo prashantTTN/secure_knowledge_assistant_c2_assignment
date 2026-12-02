@@ -178,6 +178,142 @@ Here are the details with more information.
         self.assertIsNone(select_api_key(FakeCtx(None), None))
         self.assertIsNone(select_api_key(None, None))
 
+    def test_embedding_retry_on_rate_limit(self):
+        from unittest.mock import patch
+        from app.rag import embeddings
+
+        class RateLimitError(Exception):
+            code = 429
+
+        class FakeModels:
+            def __init__(self, failures):
+                self.failures = failures
+                self.calls = 0
+
+            def embed_content(self, **kwargs):
+                self.calls += 1
+                if self.calls <= self.failures:
+                    raise RateLimitError("429 RESOURCE_EXHAUSTED. Please retry in 39.5s.")
+                return "ok"
+
+        class FakeClient:
+            def __init__(self, failures):
+                self.models = FakeModels(failures)
+
+        # The wait time comes from the error message (plus 1 second), with a default otherwise
+        self.assertAlmostEqual(embeddings._retry_delay_seconds(RateLimitError("Please retry in 39.5s")), 40.5)
+        self.assertEqual(embeddings._retry_delay_seconds(RateLimitError("quota")), embeddings.EMBED_DEFAULT_WAIT_SECONDS)
+
+        # Two rate-limit errors, then success: waits twice and returns the result
+        client = FakeClient(failures=2)
+        with patch.object(embeddings.time, "sleep") as fake_sleep:
+            self.assertEqual(embeddings._embed_with_retry(client, model="m", contents="x"), "ok")
+        self.assertEqual(client.models.calls, 3)
+        self.assertEqual(fake_sleep.call_count, 2)
+
+        # Still failing after all retries: the error is raised
+        client = FakeClient(failures=100)
+        with patch.object(embeddings.time, "sleep"):
+            with self.assertRaises(RateLimitError):
+                embeddings._embed_with_retry(client, model="m", contents="x")
+        self.assertEqual(client.models.calls, embeddings.EMBED_MAX_RETRIES + 1)
+
+        # Errors that are not rate limits are raised immediately without waiting
+        class BrokenModels:
+            def embed_content(self, **kwargs):
+                raise ValueError("bad request")
+
+        class BrokenClient:
+            models = BrokenModels()
+
+        with patch.object(embeddings.time, "sleep") as fake_sleep:
+            with self.assertRaises(ValueError):
+                embeddings._embed_with_retry(BrokenClient(), model="m", contents="x")
+        fake_sleep.assert_not_called()
+
+    def test_embedding_never_falls_back_to_fake_vectors_when_gemini_configured(self):
+        from unittest.mock import patch
+        from app.rag import embeddings
+
+        class FailingModels:
+            def embed_content(self, **kwargs):
+                raise ValueError("boom")
+
+        class FailingClient:
+            models = FailingModels()
+
+        # Gemini configured but failing: raise instead of returning fake vectors
+        with patch.object(embeddings, "_get_gemini_client", return_value=FailingClient()), \
+                patch.object(embeddings, "_wait_for_quota"):
+            with self.assertRaises(embeddings.EmbeddingError):
+                embeddings.get_embedding("hello")
+            with self.assertRaises(embeddings.EmbeddingError):
+                embeddings.get_embeddings(["hello", "world"])
+
+        # No Gemini or OpenAI configured (offline mode): the deterministic fallback is still used
+        with patch.object(embeddings, "_get_gemini_client", return_value=None), \
+                patch.object(embeddings, "_get_openai_client", return_value=None):
+            self.assertEqual(len(embeddings.get_embedding("hello")), embeddings.settings.EMBEDDING_DIM)
+            self.assertEqual(len(embeddings.get_embeddings(["a", "b"])), 2)
+
+    def test_unchanged_sections_are_detected(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from app.rag.ingestion import _sections_unchanged
+
+        def fake_db(stored):
+            db = MagicMock()
+            db.query.return_value.filter.return_value.order_by.return_value.all.return_value = stored
+            return db
+
+        doc = SimpleNamespace(id="d1", title="Leave Policy")
+        parsed = [{"title": "Overview", "content": "A"}, {"title": "Parental", "content": "B"}]
+        stored = [
+            SimpleNamespace(section_title="Overview", content="A", embedding=[0.1]),
+            SimpleNamespace(section_title="Parental", content="B", embedding=[0.2]),
+        ]
+
+        self.assertTrue(_sections_unchanged(fake_db(stored), doc, "Leave Policy", parsed))
+        # A changed title (part of the embedded text), text, section count or missing embedding means re-embed
+        self.assertFalse(_sections_unchanged(fake_db(stored), doc, "Leave Policy v2", parsed))
+        changed = [parsed[0], {"title": "Parental", "content": "B edited"}]
+        self.assertFalse(_sections_unchanged(fake_db(stored), doc, "Leave Policy", changed))
+        self.assertFalse(_sections_unchanged(fake_db(stored[:1]), doc, "Leave Policy", parsed))
+        no_embedding = [stored[0], SimpleNamespace(section_title="Parental", content="B", embedding=None)]
+        self.assertFalse(_sections_unchanged(fake_db(no_embedding), doc, "Leave Policy", parsed))
+
+    def test_embedding_quota_throttle(self):
+        from unittest.mock import patch
+        from app.rag import embeddings
+
+        class FakeClock:
+            def __init__(self):
+                self.now = 1000.0
+                self.slept = []
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                self.slept.append(seconds)
+                self.now += seconds
+
+        clock = FakeClock()
+        embeddings._embed_recent.clear()
+        with patch.object(embeddings.time, "monotonic", clock.monotonic), \
+                patch.object(embeddings.time, "sleep", clock.sleep):
+            # 90 texts fit in the first minute without waiting
+            embeddings._wait_for_quota(40)
+            embeddings._wait_for_quota(40)
+            embeddings._wait_for_quota(10)
+            self.assertEqual(clock.slept, [])
+
+            # The next batch must wait for the oldest calls to leave the 60s window
+            embeddings._wait_for_quota(40)
+            self.assertEqual(len(clock.slept), 1)
+            self.assertAlmostEqual(clock.slept[0], 60.0)
+        embeddings._embed_recent.clear()
+
     def test_system_instruction_loaded(self):
         self.assertIn("CRITICAL RULES:", SYSTEM_INSTRUCTION)
         self.assertIn("CITATION REQUIREMENT:", SYSTEM_INSTRUCTION)

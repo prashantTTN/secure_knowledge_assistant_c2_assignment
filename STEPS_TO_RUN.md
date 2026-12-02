@@ -162,6 +162,10 @@ To restore the sample documents and application key:
 docker compose exec backend python seed.py
 ```
 
+> **Unchanged documents are skipped.** Seeding (which also runs every time the backend starts) keeps the stored embeddings of any document whose title and sections are identical to the file, so a normal restart takes seconds and uses no embedding quota. Use `docker compose exec backend python seed.py --force` to re-embed everything (for example to repair bad embeddings). `TRUNCATE` also forces a full re-embed.
+>
+> **A full (re-)embed takes a few minutes on the free Gemini tier.** The embedding API allows 100 texts per minute, and the sample documents have about 280 sections. The seed script paces itself (about 90 texts per minute) and logs `Embedding quota ... Waiting Ns` while it pauses. Let it finish; do not start `evaluate.py` until it does. If the quota is still exhausted after several retries, seeding stops with an `ERROR ... Seeding stopped at '<doc>'` message instead of storing placeholder vectors. Wait a minute and run it again. (The backend container still starts the API in that case.)
+
 ### How to Completely Reset Docker
 To stop containers, delete volumes, and boot up fresh:
 

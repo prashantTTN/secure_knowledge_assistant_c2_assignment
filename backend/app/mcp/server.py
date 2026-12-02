@@ -7,6 +7,7 @@ from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.security import hash_api_key, sanitize_log_text
 from app.models.entities import APIKey, AuditLog
+from app.rag.embeddings import EmbeddingError
 from app.rag.retriever import (
     retrieve_relevant_sections,
     get_document_section_by_title,
@@ -147,7 +148,15 @@ def search_knowledge(ctx: Context, query: str, limit: int = 5, api_key: Optional
             )
             return AUTH_REQUIRED_MESSAGE
         team, user_name = auth
-        results = retrieve_relevant_sections(db=db, query=query, user_team=team, limit=limit)
+        try:
+            results = retrieve_relevant_sections(db=db, query=query, user_team=team, limit=limit)
+        except EmbeddingError as e:
+            logger.error(f"search_knowledge stopped: {e}")
+            record_mcp_audit(
+                db, team, user_name, "mcp:search_knowledge", query, "ERROR",
+                (time.time() - start_time) * 1000, "embedding service unavailable",
+            )
+            return "The search service is temporarily unavailable. Please try again in a minute."
         elapsed_ms = (time.time() - start_time) * 1000
         
         if not results:

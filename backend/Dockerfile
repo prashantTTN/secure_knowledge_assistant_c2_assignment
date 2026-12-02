@@ -21,4 +21,5 @@ ENV PYTHONPATH=/app
 EXPOSE 8000
 EXPOSE 8005
 
-CMD ["sh", "-c", "python seed.py && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+# If seeding stops (for example the embedding quota is exhausted) the API still starts; fix and run seed.py again.
+CMD ["sh", "-c", "python seed.py || echo 'WARNING: seeding did not finish, see the error above. Starting the API anyway.'; uvicorn app.main:app --host 0.0.0.0 --port 8000"]
