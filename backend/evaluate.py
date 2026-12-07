@@ -116,10 +116,10 @@ def evaluate_retrieval(db: Session) -> Dict[str, Any]:
         
         # Check Hit@k
         rank = -1
-        # Check either exact id or base prefix
+        # Exact document id (with version): a superseded version must not count as a hit
         target = item["expected_doc_id"]
         for idx, did in enumerate(doc_ids):
-            if did == target or did.startswith(target.rsplit("-v", 1)[0]):
+            if did == target:
                 rank = idx + 1
                 break
 
@@ -184,7 +184,7 @@ def evaluate_security_isolation(db: Session) -> Dict[str, Any]:
         direct_access = get_document_section_by_title(
             db=db,
             document_id=test["forbidden_doc_id"],
-            section_title="Overview",
+            section_title="",  # empty matches the first section: if access leaked, this returns content
             user_team=test["team"],
         )
         direct_leak = direct_access is not None
@@ -329,12 +329,33 @@ def run_full_evaluation():
         db.close()
 
 
+def run_answer_key_suite() -> int:
+    """Parts A-F from the private answer key. Prints totals and failing ids only."""
+    from eval_cases import load_cases, CaseFileError
+    from eval_runner import run_answer_key, report_lines
+
+    try:
+        cases = load_cases()
+    except CaseFileError as e:
+        print("\nANSWER KEY NOT RUN")
+        for problem in e.problems:
+            print(f"  - {problem}")
+        return 1
+
+    results = run_answer_key(cases)
+    lines, exit_code = report_lines(results, cases)
+    print("\n".join(lines))
+    return exit_code
+
+
 if __name__ == "__main__":
     try:
         run_full_evaluation()
+        exit_code = run_answer_key_suite()
     except EmbeddingError as e:
         logger.error(
             f"Evaluation stopped: {e}. The numbers would be meaningless without real embeddings. "
             "Wait a minute for the Gemini quota to reset, then run it again."
         )
         raise SystemExit(1)
+    raise SystemExit(exit_code)

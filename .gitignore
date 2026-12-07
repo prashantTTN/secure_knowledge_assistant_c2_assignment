@@ -29,6 +29,14 @@ pgadmin-data/
 # Knowledge base documents (loaded into the database by backend/seed.py)
 backend/data/
 
+# Private evaluation answer key (never commit; see backend/eval_cases.template.json)
+**/eval_private/
+
+# Personal project notes (local only, not for the shared repository)
+EVALUATION.md
+STEPS_TO_RUN.md
+FEATURELIST.md
+
 # Jupyter Notebooks
 *.ipynb
 .ipynb_checkpoints/

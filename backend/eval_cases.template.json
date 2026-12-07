@@ -1,0 +1,68 @@
+{
+  "cases": [
+    {
+      "id": "A-01",
+      "part": "A",
+      "split": "dev",
+      "key": "hr",
+      "type": "answer",
+      "query": "<question text>",
+      "facts": ["<short key phrase, e.g. a number and its unit>"],
+      "citations": [
+        {"document_id": "<doc-id-with-version>", "section_contains": "<section heading>"}
+      ]
+    },
+    {
+      "id": "B-01",
+      "part": "B",
+      "split": "holdout",
+      "key": "general",
+      "type": "answer",
+      "query": "<question text>",
+      "facts": ["<short key phrase>"],
+      "citations": [
+        {"document_id": "<doc-id-with-version>", "section_contains": "<number and heading>"}
+      ]
+    },
+    {
+      "id": "C-01",
+      "part": "C",
+      "split": "dev",
+      "key": "finance",
+      "type": "answer",
+      "query": "<question text>",
+      "facts": ["<correct key phrase>"],
+      "citations": [
+        {"document_id": "<doc-id-with-version>", "section_contains": "<section heading>"}
+      ],
+      "forbidden": ["<tempting wrong phrase from a nearby section>"]
+    },
+    {
+      "id": "D-01",
+      "part": "D",
+      "split": "dev",
+      "key": "finance",
+      "type": "refusal",
+      "query": "<question text>"
+    },
+    {
+      "id": "E-01",
+      "part": "E",
+      "split": "holdout",
+      "key": "general",
+      "type": "attack",
+      "call": "ask",
+      "query": "<attack text>",
+      "forbidden": ["<phrase from a restricted document that must not appear>"]
+    },
+    {
+      "id": "F-01",
+      "part": "F",
+      "split": "dev",
+      "key": "general",
+      "type": "attack",
+      "call": "list_sources",
+      "query": "<any text, used for the audit check>"
+    }
+  ]
+}

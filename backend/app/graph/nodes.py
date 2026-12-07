@@ -18,6 +18,14 @@ logger = logging.getLogger(__name__)
 # LLM Client helper
 _llm_cache = {}
 
+# Calls where every Gemini model failed or returned nothing. The evaluation reads this to mark a
+# question inconclusive instead of scoring the fallback answer.
+_llm_failures = 0
+
+
+def llm_failure_count() -> int:
+    return _llm_failures
+
 
 class GeminiChatWrapper:
     """Wrapper around google.genai Client to integrate with LangGraph messages."""
@@ -27,6 +35,7 @@ class GeminiChatWrapper:
         self.client = genai.Client(api_key=api_key)
 
     def invoke(self, messages):
+        global _llm_failures
         system_instruction = ""
         user_content = ""
         for m in messages:
@@ -59,6 +68,9 @@ class GeminiChatWrapper:
                     break
             except Exception as e:
                 logger.warning(f"Gemini API attempt on '{m}' failed: {e}")
+
+        if not text_val:
+            _llm_failures += 1
 
         class MsgResult:
             def __init__(self, text):

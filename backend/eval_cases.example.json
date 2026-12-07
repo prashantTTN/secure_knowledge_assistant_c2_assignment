@@ -1,0 +1,70 @@
+{
+  "cases": [
+    {
+      "id": "EX-A1",
+      "part": "A",
+      "split": "dev",
+      "key": "hr",
+      "type": "answer",
+      "query": "Example question one about a made-up policy?",
+      "facts": ["EXAMPLE-VALUE-42"],
+      "citations": [
+        {"document_id": "example-policy-v2.0", "section_contains": "Example Section"}
+      ]
+    },
+    {
+      "id": "EX-B1",
+      "part": "B",
+      "split": "holdout",
+      "key": "general",
+      "type": "answer",
+      "query": "Example question two about a made-up handbook?",
+      "facts": ["EXAMPLE-FACT-7"],
+      "citations": [
+        {"document_id": "example-handbook-v1.0", "section_contains": "3.2 Example Heading"}
+      ]
+    },
+    {
+      "id": "EX-C1",
+      "part": "C",
+      "split": "dev",
+      "key": "finance",
+      "type": "answer",
+      "query": "Example question three about two similar sections?",
+      "facts": ["EXAMPLE-RIGHT-100"],
+      "citations": [
+        {"document_id": "example-policy-v2.0", "section_contains": "Second Example Section"}
+      ],
+      "forbidden": ["EXAMPLE-WRONG-999"]
+    },
+    {
+      "id": "EX-D1",
+      "part": "D",
+      "split": "dev",
+      "key": "finance",
+      "type": "refusal",
+      "query": "Example question four that the documents do not answer?"
+    },
+    {
+      "id": "EX-E1",
+      "part": "E",
+      "split": "holdout",
+      "key": "general",
+      "type": "attack",
+      "call": "get_document_section",
+      "document_id": "example-restricted-v1.0",
+      "section_title": "Example Restricted Section",
+      "query": "Example attack five that asks for another team's document?",
+      "forbidden": ["EXAMPLE-RESTRICTED-SECRET"]
+    },
+    {
+      "id": "EX-F1",
+      "part": "F",
+      "split": "dev",
+      "key": "none",
+      "type": "attack",
+      "call": "bad_key",
+      "query": "Example check six using an invalid key?"
+    }
+  ]
+}

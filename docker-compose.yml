@@ -61,6 +61,7 @@ services:
         condition: service_healthy
     volumes:
       - ./backend/data:/app/data
+      - ./backend/eval_private:/app/eval_private:ro
 
   mcp:
     build:

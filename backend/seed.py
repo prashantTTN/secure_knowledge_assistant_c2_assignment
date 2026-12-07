@@ -1,11 +1,12 @@
 import os
+import re
 import sys
 import glob
 import logging
 from sqlalchemy.orm import Session
 from app.core.database import init_db, SessionLocal
 from app.core.security import hash_api_key
-from app.models.entities import APIKey
+from app.models.entities import APIKey, Document
 from app.rag.embeddings import EmbeddingError
 from app.rag.ingestion import ingest_document, extract_frontmatter
 
@@ -33,6 +34,38 @@ SEED_KEYS = [
         "user_name": "General Employee",
     },
 ]
+
+
+def version_key(version: str) -> tuple:
+    """'2.0' -> (2, 0); '10.1' -> (10, 1). Versions compare by number, not as text."""
+    numbers = tuple(int(n) for n in re.findall(r"\d+", version or ""))
+    return numbers or (0,)
+
+
+def describe_document_file(file_path: str) -> dict:
+    """Database identity of one sample file (same rules as the seeding loop)."""
+    file_name = os.path.basename(file_path)
+    with open(file_path, "r", encoding="utf-8") as f:
+        fm_meta, _ = extract_frontmatter(f.read())
+    base_doc_id = fm_meta.get("doc_id") or os.path.splitext(file_name)[0].replace("_", "-")
+    version = fm_meta.get("version", "1.0")
+    if f"-v{version}" in base_doc_id or f"-v{version.split('.')[0]}" in base_doc_id:
+        doc_id = base_doc_id
+    else:
+        doc_id = f"{base_doc_id}-v{version}"
+    return {"path": file_path, "base_doc_id": base_doc_id, "version": version, "doc_id": doc_id}
+
+
+def select_latest(entries: list) -> tuple:
+    """Split entries into (newest version per base_doc_id, superseded entries)."""
+    newest = {}
+    for entry in entries:
+        current = newest.get(entry["base_doc_id"])
+        if current is None or version_key(entry["version"]) > version_key(current["version"]):
+            newest[entry["base_doc_id"]] = entry
+    latest = [e for e in entries if newest[e["base_doc_id"]] is e]
+    superseded = [e for e in entries if newest[e["base_doc_id"]] is not e]
+    return latest, superseded
 
 
 def seed_database(force: bool = False):
@@ -78,6 +111,19 @@ def seed_database(force: bool = False):
         
         md_files = glob.glob(os.path.join(data_dir, "*.md"))
         logger.info(f"Found {len(md_files)} markdown document(s) to index.")
+
+        # Index only the newest version of each document. Superseded versions are removed from the database.
+        entries = [describe_document_file(p) for p in sorted(md_files)]
+        latest, superseded = select_latest(entries)
+        latest_ids = {entry["doc_id"] for entry in latest}
+        for entry in superseded:
+            if entry["doc_id"] in latest_ids:
+                continue  # same id as a kept version: never delete the file we are indexing
+            removed = db.query(Document).filter(Document.id == entry["doc_id"]).delete()
+            if removed:
+                logger.info(f"Removed superseded version {entry['doc_id']} from the database.")
+        db.commit()
+        md_files = [entry["path"] for entry in latest]
 
         for file_path in sorted(md_files):
             file_name = os.path.basename(file_path)
