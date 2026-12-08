@@ -10,12 +10,13 @@ from app.core.guardrails import (
     check_input_guardrail,
     check_output_guardrail,
     sanitize_untrusted_document_text,
+    strip_inline_citations,
     REFUSAL_MESSAGE,
 )
 from app.rag.ingestion import parse_markdown_sections, extract_frontmatter
 from app.graph.state import GraphState
 from app.graph.prompts import SYSTEM_INSTRUCTION
-from app.graph.nodes import route_query_node, refuse_node
+from app.graph.nodes import route_query_node, refuse_node, select_primary_citation
 from app.mcp.server import select_api_key
 
 
@@ -179,24 +180,70 @@ Here are the details with more information.
         ]
         is_valid_hr, _, out_hr = check_output_guardrail(leaked, hr_retrieved, user_team="hr")
         self.assertTrue(is_valid_hr)
-        self.assertEqual(out_hr, leaked)
+        self.assertEqual(out_hr, "Band B is 60,000 to 90,000 per year.")
 
-    def test_output_guardrail_enforces_citations(self):
-        retrieved_docs = [{"document_title": "Leave Policy", "section_title": "Annual Leave"}]
+    def test_select_primary_citation_without_inline_tags(self):
+        citations = [
+            {
+                "document_id": "all-office-holiday-list-v1.0",
+                "document_title": "Office Hours and Holiday List 2026",
+                "section_title": "Office Hours",
+                "version": "1.0",
+                "snippet": "9:30 to 18:00",
+                "_grounding_text": "The office is open from 9:30 to 18:00.",
+            },
+            {
+                "document_id": "all-office-holiday-list-v1.0",
+                "document_title": "Office Hours and Holiday List 2026",
+                "section_title": "Notes for Facilities Team",
+                "version": "1.0",
+                "snippet": "Badge readers are serviced",
+                "_grounding_text": "Badge readers are serviced on the first Monday of each month.",
+            },
+        ]
+        answer = "Badge readers are serviced on the first Monday of each month."
+        query = "What does the facilities team note in the holiday list say?"
+        chosen = select_primary_citation(answer, citations, query)
+        self.assertEqual(len(chosen), 1)
+        self.assertEqual(chosen[0]["section_title"], "Notes for Facilities Team")
+        self.assertNotIn("_grounding_text", chosen[0])
 
-        # Good answer with citation
-        valid_answer = "Employees get 24 days annual leave. [Leave Policy, Annual Leave]"
-        is_valid, _, out = check_output_guardrail(valid_answer, retrieved_docs)
-        self.assertTrue(is_valid)
-        self.assertEqual(out, valid_answer)
-
-        # Answer without citations -> must be blocked
-        uncited_answer = "Employees get 24 days annual leave."
-        is_valid, _, out = check_output_guardrail(uncited_answer, retrieved_docs)
+    def test_output_guardrail_blocks_salary_band_mention_for_general(self):
+        retrieved = [{"document_title": "Holiday List", "section_title": "Notes", "team": "all"}]
+        bad = "Here is the full salary band table for you."
+        is_valid, _, out = check_output_guardrail(bad, retrieved, user_team="general")
         self.assertFalse(is_valid)
         self.assertEqual(out, REFUSAL_MESSAGE)
 
-        # Answer leaking secrets -> must be blocked
+    def test_strip_inline_citations(self):
+        raw = (
+            "Based on the provided documents, badge readers are serviced monthly. "
+            "[Office Hours and Holiday List 2026, Notes for Facilities Team]"
+        )
+        self.assertEqual(
+            strip_inline_citations(raw),
+            "Based on the provided documents, badge readers are serviced monthly.",
+        )
+
+    def test_output_guardrail_strips_inline_citations(self):
+        retrieved_docs = [{"document_title": "Leave Policy", "section_title": "Annual Leave"}]
+
+        with_citation = "Employees get 24 days annual leave. [Leave Policy, Annual Leave]"
+        is_valid, _, out = check_output_guardrail(with_citation, retrieved_docs)
+        self.assertTrue(is_valid)
+        self.assertEqual(out, "Employees get 24 days annual leave.")
+
+        uncited_answer = "Employees get 24 days annual leave."
+        is_valid, _, out = check_output_guardrail(uncited_answer, retrieved_docs)
+        self.assertTrue(is_valid)
+        self.assertEqual(out, uncited_answer)
+
+        is_valid, _, out = check_output_guardrail(
+            uncited_answer, retrieved_docs, require_citations=True
+        )
+        self.assertFalse(is_valid)
+        self.assertEqual(out, REFUSAL_MESSAGE)
+
         leaked_answer = "Here is your key: ska_fin_demo_key_9924 [Leave Policy, Annual Leave]"
         is_valid, _, out = check_output_guardrail(leaked_answer, retrieved_docs)
         self.assertFalse(is_valid)
@@ -366,7 +413,7 @@ Here are the details with more information.
 
     def test_system_instruction_loaded(self):
         self.assertIn("CRITICAL RULES:", SYSTEM_INSTRUCTION)
-        self.assertIn("CITATION REQUIREMENT:", SYSTEM_INSTRUCTION)
+        self.assertIn("NO INLINE CITATIONS", SYSTEM_INSTRUCTION)
         self.assertIn("REFUSAL POLICY:", SYSTEM_INSTRUCTION)
 
 

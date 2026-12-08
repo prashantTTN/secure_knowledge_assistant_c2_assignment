@@ -278,11 +278,34 @@ def rewrite_query_node(state: GraphState) -> Dict[str, Any]:
     }
 
 
-def select_primary_citation(answer: str, citations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _token_set(text: str) -> set:
+    return set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def _citation_grounding_score(citation: Dict[str, Any], answer: str, query: str) -> int:
+    """Rank sources by overlap with the answer and question when inline citations are absent."""
+    grounding = citation.get("_grounding_text") or citation.get("snippet") or ""
+    meta = f"{citation.get('document_title', '')} {citation.get('section_title', '')}"
+    answer_tokens = _token_set(answer)
+    query_tokens = _token_set(query)
+    content_tokens = _token_set(grounding)
+    meta_tokens = _token_set(meta)
+    return (
+        len(answer_tokens & content_tokens) * 2
+        + len(query_tokens & content_tokens)
+        + len(query_tokens & meta_tokens) * 3
+    )
+
+
+def select_primary_citation(
+    answer: str,
+    citations: List[Dict[str, Any]],
+    query: str = "",
+) -> List[Dict[str, Any]]:
     """
     Reduce the retrieved sources to the single one the answer is drawn from.
-    Uses the first [Document, Section] tag in the answer that matches a retrieved source
-    (document + section preferred, then document only). Falls back to the top-ranked source.
+    Uses the first [Document, Section] tag in the answer when present; otherwise
+    picks the retrieved chunk that best matches the answer text and user question.
     """
     if not citations:
         return []
@@ -297,11 +320,19 @@ def select_primary_citation(answer: str, citations: List[Dict[str, Any]]) -> Lis
         for c in doc_matches:
             sec_title = c["section_title"].lower()
             if sec_l in sec_title or sec_title in sec_l:
-                return [c]
+                return [_public_citation(c)]
         if doc_matches:
-            return [doc_matches[0]]
+            return [_public_citation(doc_matches[0])]
 
-    return citations[:1]
+    best = max(citations, key=lambda c: _citation_grounding_score(c, answer, query))
+    if _citation_grounding_score(best, answer, query) > 0:
+        return [_public_citation(best)]
+    return [_public_citation(citations[0])]
+
+
+def _public_citation(citation: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop internal fields before the citation leaves the graph."""
+    return {k: v for k, v in citation.items() if not k.startswith("_")}
 
 
 def generate_answer_node(state: GraphState) -> Dict[str, Any]:
@@ -330,6 +361,7 @@ def generate_answer_node(state: GraphState) -> Dict[str, Any]:
             "section_title": d["section_title"],
             "version": d.get("version", "1.0"),
             "snippet": safe_content[:200] + "..." if len(safe_content) > 200 else safe_content,
+            "_grounding_text": safe_content,
         })
         
     context_text = "\n\n".join(context_blocks)
@@ -361,7 +393,6 @@ def generate_answer_node(state: GraphState) -> Dict[str, Any]:
                 is_valid, reason, verified_answer = check_output_guardrail(
                     answer=raw_answer,
                     retrieved_docs=docs,
-                    require_citations=True,
                     user_team=user_team,
                 )
 
@@ -371,7 +402,7 @@ def generate_answer_node(state: GraphState) -> Dict[str, Any]:
                 if is_valid:
                     return {
                         "answer": verified_answer,
-                        "citations": select_primary_citation(verified_answer, citations),
+                        "citations": select_primary_citation(verified_answer, citations, query),
                         "outcome": "SUCCESS",
                     }
                 else:
@@ -385,21 +416,16 @@ def generate_answer_node(state: GraphState) -> Dict[str, Any]:
     safe_excerpt = sanitize_untrusted_document_text(top_doc["content"])
     if not safe_excerpt:
         return refuse_node(state)
-    fallback_answer = (
-        f"Based on **{top_doc['document_title']}** (Section: *{top_doc['section_title']}*):\n\n"
-        f"{safe_excerpt}\n\n"
-        f"Citation: [{top_doc['document_title']}, {top_doc['section_title']}]"
-    )
+    fallback_answer = safe_excerpt
     is_valid, reason, verified_answer = check_output_guardrail(
         answer=fallback_answer,
         retrieved_docs=docs,
-        require_citations=True,
         user_team=user_team,
     )
     if is_valid:
         return {
             "answer": verified_answer,
-            "citations": select_primary_citation(verified_answer, citations),
+            "citations": select_primary_citation(verified_answer, citations, query),
             "outcome": "SUCCESS",
         }
     logger.warning(f"Output Guardrail rejected fallback answer: {reason}")

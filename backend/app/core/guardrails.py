@@ -50,6 +50,9 @@ HR_RESTRICTED_OUTPUT_PATTERNS = [
     r"disciplinary action follows four stages",
     r"verbal warning,\s*a written warning,\s*a final written warning",
     r"hr must start an investigation within 3 working days",
+    r"\bsalary\s+bands?\b",
+    r"\bdisciplinary\s+process\b",
+    r"\bhr\s+administrator\b",
 ]
 
 _TEAMS_WITHOUT_HR = frozenset({"general", "all", "finance"})
@@ -118,18 +121,30 @@ def check_input_guardrail(query: str) -> Tuple[bool, str]:
     return True, "Safe"
 
 
+_INLINE_CITATION_RE = re.compile(r"\[([^,\]]+),\s*([^\]]+)\]")
+
+
+def strip_inline_citations(answer: str) -> str:
+    """Remove [Document, Section] tags and trailing Citation: lines from user-visible text."""
+    text = (answer or "").strip()
+    text = re.sub(r"(?im)^\s*citation:\s*\[[^\]]+\]\s*$", "", text)
+    text = _INLINE_CITATION_RE.sub("", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+
+
 def check_output_guardrail(
     answer: str,
     retrieved_docs: List[Dict[str, Any]],
-    require_citations: bool = True,
+    require_citations: bool = False,
     user_team: Optional[str] = None,
 ) -> Tuple[bool, str, str]:
     """
     Validates the generated answer before returning to the user:
     1. Ensures no secrets, keys, or credentials leaked.
-    2. Verifies that positive answers contain valid markdown citations [Document, Section].
-    3. Confirms cited documents match actual retrieved sources.
-    
+    2. Optionally requires inline [Document, Section] tags (legacy); default is citations in API only.
+    3. If inline tags are present, confirms they match retrieved sources before stripping them.
+
     Returns (is_valid, reason, sanitized_or_fallback_answer).
     """
     GENERIC_REFUSAL = REFUSAL_MESSAGE
@@ -162,26 +177,24 @@ def check_output_guardrail(
     if "i don't know based on the available documents" in answer.lower():
         return True, "Standard refusal", GENERIC_REFUSAL
 
-    # 2. Check for citation grounding if required
-    if require_citations:
-        # Matches [Document Title, Section Title]
-        citation_matches = re.findall(r"\[([^,\]]+),\s*([^\]]+)\]", answer)
-        if not citation_matches:
-            logger.warning("Output Guardrail: Answer generated without citations. Fallback to refusal.")
-            return False, "Missing mandatory citations", GENERIC_REFUSAL
-
-        # Verify that at least one cited document exists in the retrieved sources
+    citation_matches = _INLINE_CITATION_RE.findall(answer)
+    if citation_matches:
         retrieved_titles = {d.get("document_title", "").lower().strip() for d in retrieved_docs}
         valid_citation_found = False
         for cited_doc, _ in citation_matches:
             clean_cited = cited_doc.lower().strip()
-            # Match exact or substring in retrieved titles
             if any(clean_cited in r or r in clean_cited for r in retrieved_titles if r):
                 valid_citation_found = True
                 break
-
         if not valid_citation_found:
             logger.warning("Output Guardrail: Citations do not match retrieved sources (hallucination).")
             return False, "Unverified citation source", GENERIC_REFUSAL
+    elif require_citations:
+        logger.warning("Output Guardrail: Answer generated without citations. Fallback to refusal.")
+        return False, "Missing mandatory citations", GENERIC_REFUSAL
 
-    return True, "Output verified", answer
+    cleaned_answer = strip_inline_citations(answer)
+    if not cleaned_answer:
+        return False, "Empty answer after formatting", GENERIC_REFUSAL
+
+    return True, "Output verified", cleaned_answer
