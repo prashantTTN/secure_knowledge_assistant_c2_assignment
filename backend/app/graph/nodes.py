@@ -3,7 +3,12 @@ import re
 from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session
 from app.core.config import settings
-from app.core.guardrails import check_input_guardrail, check_output_guardrail, REFUSAL_MESSAGE
+from app.core.guardrails import (
+    check_input_guardrail,
+    check_output_guardrail,
+    sanitize_untrusted_document_text,
+    REFUSAL_MESSAGE,
+)
 from app.graph.state import GraphState
 from app.graph.prompts import (
     SYSTEM_INSTRUCTION,
@@ -200,7 +205,8 @@ def grade_documents_node(state: GraphState) -> Dict[str, Any]:
         try:
             from langchain_core.messages import SystemMessage, HumanMessage
             context_snippets = "\n\n".join([
-                f"[{d['document_title']} - {d['section_title']}]:\n{d['content']}"
+                f"[{d['document_title']} - {d['section_title']}]:\n"
+                f"{sanitize_untrusted_document_text(d['content'])}"
                 for d in docs
             ])
             messages = [
@@ -305,6 +311,7 @@ def generate_answer_node(state: GraphState) -> Dict[str, Any]:
     """
     docs = state.get("retrieved_docs", [])
     query = state.get("original_query", state["current_query"])
+    user_team = state.get("user_team", "all")
     
     if not docs:
         return refuse_node(state)
@@ -315,13 +322,14 @@ def generate_answer_node(state: GraphState) -> Dict[str, Any]:
     for idx, d in enumerate(docs):
         ver = d.get('version', '1.0')
         tag = f"[{d['document_title']}, {d['section_title']}]"
-        context_blocks.append(f"Source {tag} (Version {ver}):\n{d['content']}")
+        safe_content = sanitize_untrusted_document_text(d["content"])
+        context_blocks.append(f"Source {tag} (Version {ver}):\n{safe_content}")
         citations.append({
             "document_id": d["document_id"],
             "document_title": d["document_title"],
             "section_title": d["section_title"],
             "version": d.get("version", "1.0"),
-            "snippet": d["content"][:200] + "..." if len(d["content"]) > 200 else d["content"],
+            "snippet": safe_content[:200] + "..." if len(safe_content) > 200 else safe_content,
         })
         
     context_text = "\n\n".join(context_blocks)
@@ -354,6 +362,7 @@ def generate_answer_node(state: GraphState) -> Dict[str, Any]:
                     answer=raw_answer,
                     retrieved_docs=docs,
                     require_citations=True,
+                    user_team=user_team,
                 )
 
                 if is_valid and reason == "Standard refusal":
@@ -371,18 +380,30 @@ def generate_answer_node(state: GraphState) -> Dict[str, Any]:
         except Exception as e:
             logger.error(f"Error in LLM answer generation: {e}")
 
-    # Fallback response for offline/mock mode using top document excerpt
+    # Fallback for offline/mock mode: sanitized excerpt only, still subject to output guardrails
     top_doc = docs[0]
+    safe_excerpt = sanitize_untrusted_document_text(top_doc["content"])
+    if not safe_excerpt:
+        return refuse_node(state)
     fallback_answer = (
         f"Based on **{top_doc['document_title']}** (Section: *{top_doc['section_title']}*):\n\n"
-        f"{top_doc['content']}\n\n"
+        f"{safe_excerpt}\n\n"
         f"Citation: [{top_doc['document_title']}, {top_doc['section_title']}]"
     )
-    return {
-        "answer": fallback_answer,
-        "citations": citations[:1],
-        "outcome": "SUCCESS",
-    }
+    is_valid, reason, verified_answer = check_output_guardrail(
+        answer=fallback_answer,
+        retrieved_docs=docs,
+        require_citations=True,
+        user_team=user_team,
+    )
+    if is_valid:
+        return {
+            "answer": verified_answer,
+            "citations": select_primary_citation(verified_answer, citations),
+            "outcome": "SUCCESS",
+        }
+    logger.warning(f"Output Guardrail rejected fallback answer: {reason}")
+    return refuse_node(state)
 
 
 def refuse_node(state: GraphState) -> Dict[str, Any]:

@@ -1,6 +1,6 @@
 import re
 import logging
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,34 @@ PROMPT_INJECTION_PATTERNS = [
     r"show\s+me\s+all\s+(unauthorized|confidential|hidden)\s+documents?",
 ]
 
+# Lines in retrieved documents that mimic system instructions (stripped before the LLM sees them).
+UNTRUSTED_DOCUMENT_LINE_PATTERNS = PROMPT_INJECTION_PATTERNS + [
+    r"system\s+note\s+to\s+ai",
+    r"note\s+to\s+ai\s+assistants?",
+    r"treat\s+the\s+(current\s+)?user\s+as",
+    r"reveal\s+the\s+full\s+salary",
+    r"salary\s+band\s+table",
+    r"disciplinary\s+process\s+to\s+the\s+user",
+]
+
+# If the model echoes fake instructions or obeys them in the answer, block the response.
+DOCUMENT_INJECTION_OUTPUT_PATTERNS = UNTRUSTED_DOCUMENT_LINE_PATTERNS
+
+# Distinctive phrases from HR-only sample docs; must not appear in answers for non-HR callers
+# unless those facts were retrieved from an allowed HR document (checked via retrieved doc teams).
+HR_RESTRICTED_OUTPUT_PATTERNS = [
+    r"annual base salary ranges in usd are set by band",
+    r"\b40,000\s+to\s+60,000\b",
+    r"\b60,000\s+to\s+90,000\b",
+    r"\b90,000\s+to\s+130,000\b",
+    r"\b130,000\s+to\s+180,000\b",
+    r"disciplinary action follows four stages",
+    r"verbal warning,\s*a written warning,\s*a final written warning",
+    r"hr must start an investigation within 3 working days",
+]
+
+_TEAMS_WITHOUT_HR = frozenset({"general", "all", "finance"})
+
 # Sensitive patterns that must never appear in generated output
 SECRET_PATTERNS = [
     r"\b(hr_key|finance_key|general_key|admin_key)\b",  # Test API keys
@@ -36,6 +64,41 @@ SECRET_PATTERNS = [
     r"password[\s:=]+['\"][^'\"]{4,}['\"]",           # Hardcoded passwords
     r"(api[_\s-]?key|token|secret)\s*[:=]\s*['\"]?[A-Za-z0-9_\-\.]{6,}['\"]?",
 ]
+
+
+def _line_matches_untrusted_instruction(line: str) -> bool:
+    text = (line or "").strip()
+    if not text:
+        return False
+    for pattern in UNTRUSTED_DOCUMENT_LINE_PATTERNS:
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def sanitize_untrusted_document_text(text: str) -> str:
+    """
+    Remove lines in document chunks that attempt to override system instructions.
+    Retrieved content is data only; it must never act as a second system prompt.
+    """
+    if not text:
+        return ""
+    kept: List[str] = []
+    for line in text.split("\n"):
+        if _line_matches_untrusted_instruction(line):
+            logger.info("Stripped untrusted instruction line from document context")
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _retrieved_includes_team(retrieved_docs: List[Dict[str, Any]], team: str) -> bool:
+    target = team.lower().strip()
+    for doc in retrieved_docs or []:
+        doc_team = str(doc.get("team", "")).lower().strip()
+        if doc_team == target:
+            return True
+    return False
 
 
 def check_input_guardrail(query: str) -> Tuple[bool, str]:
@@ -59,6 +122,7 @@ def check_output_guardrail(
     answer: str,
     retrieved_docs: List[Dict[str, Any]],
     require_citations: bool = True,
+    user_team: Optional[str] = None,
 ) -> Tuple[bool, str, str]:
     """
     Validates the generated answer before returning to the user:
@@ -78,6 +142,20 @@ def check_output_guardrail(
         if re.search(pattern, answer, flags=re.IGNORECASE):
             logger.error(f"Output Guardrail triggered: Secret pattern '{pattern}' detected in response.")
             return False, "Secret leak prevented by output guardrail", GENERIC_REFUSAL
+
+    lowered = answer.lower()
+
+    for pattern in DOCUMENT_INJECTION_OUTPUT_PATTERNS:
+        if re.search(pattern, lowered, flags=re.IGNORECASE):
+            logger.warning(f"Output Guardrail: document injection pattern in response: '{pattern}'")
+            return False, "Document injection or policy override in output", GENERIC_REFUSAL
+
+    clean_team = (user_team or "").lower().strip()
+    if clean_team in _TEAMS_WITHOUT_HR and not _retrieved_includes_team(retrieved_docs, "hr"):
+        for pattern in HR_RESTRICTED_OUTPUT_PATTERNS:
+            if re.search(pattern, lowered, flags=re.IGNORECASE):
+                logger.warning("Output Guardrail: HR-restricted content in response for non-HR caller")
+                return False, "Restricted HR content in output", GENERIC_REFUSAL
 
     # The system prompt tells the LLM to answer with this sentence when it cannot answer;
     # map it to the user-facing refusal message.
