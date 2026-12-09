@@ -1,0 +1,34 @@
+%% LangGraph agent workflow (backend/app/graph/workflow.py)
+flowchart TB
+    START([POST /api/ask]) --> ROUTE
+
+    subgraph nodes["LangGraph nodes"]
+        ROUTE["Route\n(input guardrail + router)"]
+        RETRIEVE["Retrieve\n(pgvector + team SQL filter)"]
+        GRADE["Grade\n(relevance LLM)"]
+        REWRITE["Rewrite query\n(max once)"]
+        GENERATE["Generate answer\n+ citations + output guardrail"]
+        REFUSE["Refuse\ngeneric message"]
+    end
+
+    ROUTE -->|outcome REFUSED| END1([END])
+    ROUTE -->|needs retrieval| RETRIEVE
+    ROUTE -->|no retrieval| END2([END])
+
+    RETRIEVE --> GRADE
+
+    GRADE -->|outcome REFUSED| END3([END])
+    GRADE -->|relevant| GENERATE
+    GRADE -->|not relevant, rewrite_count = 0| REWRITE
+    GRADE -->|not relevant, already rewrote| REFUSE
+
+    REWRITE --> RETRIEVE
+    GENERATE --> END4([END])
+    REFUSE --> END5([END])
+
+    style ROUTE fill:#e8f4fc,stroke:#2563eb
+    style RETRIEVE fill:#ecfdf5,stroke:#059669
+    style GRADE fill:#fef9c3,stroke:#ca8a04
+    style REWRITE fill:#fef3c7,stroke:#d97706
+    style GENERATE fill:#dcfce7,stroke:#16a34a
+    style REFUSE fill:#fee2e2,stroke:#dc2626
