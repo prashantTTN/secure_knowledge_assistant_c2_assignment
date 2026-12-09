@@ -56,8 +56,9 @@ class GeminiChatWrapper:
             temperature=0.0,
         )
 
-        # Prefer high-availability fast model first with fallback
-        models_to_try = ["gemini-3.5-flash-lite", self.model, "gemini-2.5-flash"]
+        # Try requested model first, then fallback to fast alternatives
+        # Gemma models work via Google's Generative AI API with Gemini API key
+        models_to_try = [self.model, "gemini-3.5-flash-lite", "gemini-2.5-flash"]
         models_to_try = list(dict.fromkeys([m for m in models_to_try if m]))
         text_val = ""
 
@@ -70,9 +71,10 @@ class GeminiChatWrapper:
                 )
                 if response and response.text:
                     text_val = response.text.strip()
+                    logger.info(f"Successfully used model: {m}")
                     break
             except Exception as e:
-                logger.warning(f"Gemini API attempt on '{m}' failed: {e}")
+                logger.warning(f"Google API attempt on '{m}' failed: {e}")
 
         if not text_val:
             _llm_failures += 1
@@ -219,17 +221,39 @@ def grade_documents_node(state: GraphState) -> Dict[str, Any]:
             logger.info(f"Relevance grading outcome: {is_relevant} (LLM reply: {result})")
             return {"is_relevant": is_relevant}
         except Exception as e:
-            logger.warning(f"Relevance grading error: {e}. Defaulting to True if docs exist.")
+            logger.warning(f"Relevance grading error: {e}. Defaulting to heuristic.")
 
-    # Fallback heuristic: check if keyword overlap exists
-    query_words = set(re.findall(r"\w+", query.lower()))
+    # Fallback heuristic: improved keyword matching with stopword filtering
+    # Only look for meaningful content words, not generic function words
+    import re
+    common_words = {'what', 'when', 'where', 'does', 'the', 'a', 'an', 'and', 'or', 'in', 'on', 'at', 'is', 'are', 
+                   'how', 'many', 'much', 'can', 'will', 'have', 'do', 'of', 'for', 'by', 'to', 'you', 'your',
+                   'company', 'policy', 'employee', 'employees', 'question', 'answer', 'information'}
+    
+    query_words = set(w for w in re.findall(r"\w+", query.lower()) 
+                     if len(w) > 2 and w not in common_words)
+    
+    if not query_words:
+        # If query has no meaningful words, default to true (all greetings should pass routing)
+        return {"is_relevant": True}
+    
     has_match = False
     for d in docs:
-        doc_words = set(re.findall(r"\w+", (d["content"] + " " + d["section_title"]).lower()))
-        if len(query_words.intersection(doc_words)) >= 2:
+        doc_text = d["content"] + " " + d["section_title"]
+        doc_words = set(w for w in re.findall(r"\w+", doc_text.lower())
+                       if len(w) > 2 and w not in common_words)
+        
+        # Need at least 2 meaningful word matches to consider it relevant
+        # This prevents matching on a single generic term
+        matches = query_words.intersection(doc_words)
+        min_matches_needed = 2
+        
+        if len(matches) >= min_matches_needed:
             has_match = True
+            logger.info(f"Heuristic grading: relevant. Matched words: {matches}")
             break
             
+    logger.info(f"Heuristic grading outcome: {has_match} (query_words: {query_words})")
     return {"is_relevant": has_match}
 
 
@@ -438,6 +462,7 @@ def refuse_node(state: GraphState) -> Dict[str, Any]:
     Enforces rule: a restricted document gets the exact same reply as a missing one,
     so its existence is never revealed.
     """
+    logger.info("REFUSE NODE CALLED - Setting outcome=REFUSED and returning refusal message")
     return {
         "answer": REFUSAL_MESSAGE,
         "citations": [],

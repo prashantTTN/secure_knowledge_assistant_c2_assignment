@@ -9,6 +9,57 @@ from app.rag.reranker import rerank
 logger = logging.getLogger(__name__)
 
 
+def judge_relevance(query: str, doc_title: str, section: str, snippet: str) -> float:
+    """
+    Quick LLM-based relevance judge to refine retrieval results.
+    Returns a relevance score 0.0-1.0 where 1.0 is highly relevant.
+    Uses fast reasoning without detailed analysis to stay practical.
+    """
+    try:
+        from app.graph.nodes import get_llm
+        
+        llm = get_llm()
+        if not llm:
+            return 0.5  # Neutral score if LLM unavailable
+        
+        from langchain_core.messages import SystemMessage, HumanMessage
+        
+        judge_prompt = (
+            "You are a relevance judge. Rate how relevant this document section is to the user's query.\n"
+            "Respond with ONLY a number 0-10 (where 0=not relevant, 10=very relevant).\n"
+            "Be practical: some partial matches are acceptable if they address the query topic."
+        )
+        
+        judge_input = (
+            f"Query: {query}\n\n"
+            f"Document: {doc_title}\n"
+            f"Section: {section}\n\n"
+            f"Content snippet: {snippet[:300]}"
+        )
+        
+        messages = [
+            SystemMessage(content=judge_prompt),
+            HumanMessage(content=judge_input),
+        ]
+        
+        response = llm.invoke(messages)
+        result_text = response.content.strip()
+        
+        # Extract numeric score
+        import re
+        scores = re.findall(r'\d+', result_text)
+        if scores:
+            score = int(scores[0])
+            normalized = min(10, max(0, score)) / 10.0
+            logger.debug(f"Judge score for '{doc_title}/{section}': {score}/10 -> {normalized}")
+            return normalized
+        
+        return 0.5  # Default if parsing fails
+    except Exception as e:
+        logger.debug(f"Judge relevance call failed: {e}")
+        return 0.5  # Default neutral score
+
+
 def retrieve_relevant_sections(
     db: Session,
     query: str,
@@ -22,6 +73,11 @@ def retrieve_relevant_sections(
       - Admin sees all documents
       - Specific team (e.g. 'hr') sees 'hr' and 'all' documents
       - 'all' or general employee sees only 'all' documents
+    
+    Retrieval pipeline:
+    1. Vector search gets candidates
+    2. FlashRank reranks based on cross-encoder
+    3. LLM judge refines top results for better accuracy
     """
     clean_team = (user_team or "all").lower().strip()
     query_emb = get_embedding(query)
@@ -75,9 +131,32 @@ def retrieve_relevant_sections(
             "similarity_score": cosine_sim,
         })
         
-    # Apply local cross-encoder reranking
+    # Apply local cross-encoder reranking (FlashRank)
     reranked = rerank(query=query, items=candidate_items, top_n=limit)
-    return reranked
+    
+    # Apply LLM-based judge to refine top results (practical filtering, not perfect)
+    # Only judge the top candidates to keep processing fast
+    refined = []
+    for item in reranked[:min(len(reranked), 15)]:  # Judge top 15 candidates max
+        judge_score = judge_relevance(
+            query=query,
+            doc_title=item["document_title"],
+            section=item["section_title"],
+            snippet=item["content"]
+        )
+        item["judge_score"] = judge_score
+        # Keep items with reasonable relevance (> 0.4 threshold)
+        if judge_score > 0.4:
+            refined.append(item)
+    
+    # If judge filtered out too much, fall back to reranked results
+    if not refined:
+        logger.debug("LLM judge filtered all results; using reranked results instead.")
+        return reranked[:limit]
+    
+    # Sort refined results by judge score, then rerank score
+    refined.sort(key=lambda x: (x.get("judge_score", 0.5), x.get("rerank_score", 0.0)), reverse=True)
+    return refined[:limit]
 
 
 def get_document_section_by_title(

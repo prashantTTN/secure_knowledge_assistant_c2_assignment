@@ -34,6 +34,10 @@ def create_knowledge_graph(db: Session):
     
     # 3. Conditional route after 'route'
     def check_route(state: GraphState):
+        # If input guardrail refused the query, stop immediately
+        if state.get("outcome") == "REFUSED":
+            logger.info("Query was refused at routing stage; exiting early.")
+            return END
         if state.get("needs_retrieval", True):
             return "retrieve"
         return END
@@ -52,6 +56,10 @@ def create_knowledge_graph(db: Session):
     
     # 5. Conditional route after 'grade'
     def decide_after_grading(state: GraphState):
+        # If guardrail already refused the query, stop immediately
+        if state.get("outcome") == "REFUSED":
+            logger.info("Query was refused; skipping generation and exiting early.")
+            return END
         is_relevant = state.get("is_relevant", False)
         rewrite_count = state.get("rewrite_count", 0)
         
@@ -69,6 +77,7 @@ def create_knowledge_graph(db: Session):
             "generate": "generate",
             "rewrite": "rewrite",
             "refuse": "refuse",
+            END: END,
         }
     )
     
