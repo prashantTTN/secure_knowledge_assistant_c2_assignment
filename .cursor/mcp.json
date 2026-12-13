@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "secure-knowledge-assistant": {
+      "url": "http://localhost:8005/mcp",
+      "headers": {
+        "X-API-Key": "hr_key"
+      }
+    }
+  }
+}
