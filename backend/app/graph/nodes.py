@@ -56,9 +56,9 @@ class GeminiChatWrapper:
             temperature=0.0,
         )
 
-        # Try requested model first, then fallback to fast alternatives
-        # Gemma models work via Google's Generative AI API with Gemini API key
-        models_to_try = [self.model, "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+        # Try requested model first, then a single stable fallback.
+        # Keep this list minimal to avoid deterministic 404s on deprecated models.
+        models_to_try = [self.model, "gemini-3.5-flash-lite"]
         models_to_try = list(dict.fromkeys([m for m in models_to_try if m]))
         text_val = ""
 
